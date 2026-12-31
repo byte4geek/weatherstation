@@ -329,6 +329,7 @@ int rain_sensor_pin = 14;         // Default pin GPIO14
 int i2c_sda_pin = 4;
 int i2c_scl_pin = 5;
 int i2c_clock_khz = 100;
+int i2c_recovery_errors = 3;
 int altitude_m = 0;
 float temp_offset = 0.0f;
 float hum_offset = 0.0f;
@@ -660,6 +661,8 @@ void load_settings() {
     i2c_sda_pin           = prefs.getInt("sda", 4);
     i2c_scl_pin           = prefs.getInt("scl", 5);
     i2c_clock_khz         = prefs.getInt("i2c_clk", 100);
+    i2c_recovery_errors   = prefs.getInt("i2c_rec_err", 3);
+    if (i2c_recovery_errors < 0) i2c_recovery_errors = 0;
     altitude_m            = prefs.getInt("alt", 0);
     temp_offset           = prefs.getFloat("t_offset", 0.0f);
     hum_offset            = prefs.getFloat("h_offset", 0.0f);
@@ -704,6 +707,83 @@ void load_settings() {
     prefs.end();
 }
 
+static unsigned long last_i2c_recovery_ms = 0;
+static uint8_t i2c_consecutive_failures = 0;
+
+// Recovers a locked I2C bus (SDA held LOW by a stalled slave) per NXP AN10216.
+// Works on both ESP8266 and ESP32 by clocking SCL until SDA is released, then issuing a STOP.
+void recover_i2c_bus(bool reinit_wire) {
+    if (reinit_wire) {
+#if defined(ESP32)
+        Wire.end(); // Release ESP32 hardware I2C peripheral from GPIO matrix before bit-banging
+#endif
+    }
+
+    // Ensure GPO output latches are 0 (critical for ESP8266 software I2C which assumes GPO=0)
+    // and release both lines using open-drain INPUT_PULLUP (never drive HIGH in push-pull mode).
+    digitalWrite(i2c_sda_pin, LOW);
+    digitalWrite(i2c_scl_pin, LOW);
+    pinMode(i2c_sda_pin, INPUT_PULLUP);
+    pinMode(i2c_scl_pin, INPUT_PULLUP);
+    delayMicroseconds(10);
+
+    bool was_stuck = (digitalRead(i2c_sda_pin) == LOW);
+    if (was_stuck) {
+        app_log("[I2C] SDA stuck LOW detected. Running bus recovery...");
+
+        // Clock SCL up to 16 times using open-drain (OUTPUT+LOW for low, INPUT_PULLUP for high)
+        for (int i = 0; i < 16; i++) {
+            digitalWrite(i2c_scl_pin, LOW);
+            pinMode(i2c_scl_pin, OUTPUT);
+            delayMicroseconds(10);
+            pinMode(i2c_scl_pin, INPUT_PULLUP);
+            delayMicroseconds(10);
+            if (digitalRead(i2c_sda_pin) == HIGH) {
+                break;
+            }
+        }
+
+        // Generate manual STOP condition (SDA LOW -> SCL HIGH -> SDA HIGH) using open-drain
+        digitalWrite(i2c_sda_pin, LOW);
+        pinMode(i2c_sda_pin, OUTPUT);
+        delayMicroseconds(10);
+        pinMode(i2c_scl_pin, INPUT_PULLUP);
+        delayMicroseconds(10);
+        pinMode(i2c_sda_pin, INPUT_PULLUP);
+        delayMicroseconds(10);
+
+        if (digitalRead(i2c_sda_pin) == HIGH) {
+            app_log("[I2C] Bus recovery succeeded (SDA is HIGH).");
+        } else {
+            app_log("[I2C] Warning: SDA still LOW after recovery pulses.");
+        }
+    }
+
+    if (reinit_wire) {
+        Wire.begin(i2c_sda_pin, i2c_scl_pin);
+        Wire.setClock(i2c_clock_khz * 1000);
+        delay(50);
+
+        // Force re-initialization of I2C sensors on the recovered bus
+        has_aht20 = false;
+        has_bmp280 = false;
+        has_ens160 = false;
+
+        Wire.beginTransmission(0x36);
+        has_as5600 = (Wire.endTransmission() == 0);
+
+        Wire.beginTransmission(0x23);
+        if (Wire.endTransmission() == 0) {
+            has_bh1750 = true;
+            Wire.beginTransmission(0x23);
+            Wire.write(0x10); // Continuous H-resolution mode
+            Wire.endTransmission();
+        } else {
+            has_bh1750 = false;
+        }
+    }
+}
+
 uint16_t read_as5600_raw_angle() {
     Wire.beginTransmission(0x36);
     Wire.write(0x0C); // RAW ANGLE register
@@ -721,9 +801,13 @@ uint16_t read_as5600_raw_angle() {
 }
 
 void read_wind_direction() {
+    static uint8_t as5600_err_count = 0;
+    int err_thresh = (i2c_recovery_errors > 0) ? i2c_recovery_errors : 3;
+
     if (has_as5600) {
         uint16_t raw = read_as5600_raw_angle();
         if (raw != 0xFFFF) {
+            as5600_err_count = 0;
             float deg = (float)raw * 360.0f / 4096.0f;
             float calibrated_deg = deg - wind_dir_offset;
             if (calibrated_deg < 0.0f)   calibrated_deg += 360.0f;
@@ -751,16 +835,27 @@ void read_wind_direction() {
                         raw, calibrated_deg, wind_dir_buf_count, wind_dir_deg);
             }
         } else {
+            as5600_err_count++;
+            i2c_consecutive_failures++;
             if (debug_logs_enabled) {
-                app_log("[I2C Debug] [AS5600] Discarded - Read failed");
+                app_log("[I2C Debug] [AS5600] Discarded - Read failed (%u/%d)", as5600_err_count, err_thresh);
+            }
+            if (as5600_err_count >= err_thresh) {
+                has_as5600 = false;
+                as5600_err_count = 0;
+                app_log("[AS5600] Repeated read failures. Resetting sensor status...");
             }
         }
     }
 }
 void read_lux_sensor() {
+    static uint8_t bh1750_err_count = 0;
+    int err_thresh = (i2c_recovery_errors > 0) ? i2c_recovery_errors : 3;
+
     if (has_bh1750) {
         Wire.requestFrom(0x23, 2);
         if (Wire.available() >= 2) {
+            bh1750_err_count = 0;
             uint16_t raw = Wire.read();
             raw <<= 8;
             raw |= Wire.read();
@@ -775,8 +870,15 @@ void read_lux_sensor() {
                 app_log("[I2C Debug] [BH1750] Accepted read - Raw: %u, Lux: %s lx, Solar Rad: %s W/m²", raw, String(lux, 1).c_str(), String(solar_radiation_wm2, 1).c_str());
             }
         } else {
+            bh1750_err_count++;
+            i2c_consecutive_failures++;
             if (debug_logs_enabled) {
-                app_log("[I2C Debug] [BH1750] Discarded - Read failed");
+                app_log("[I2C Debug] [BH1750] Discarded - Read failed (%u/%d)", bh1750_err_count, err_thresh);
+            }
+            if (bh1750_err_count >= err_thresh) {
+                has_bh1750 = false;
+                bh1750_err_count = 0;
+                app_log("[BH1750] Repeated read failures. Resetting sensor status...");
             }
         }
     } else {
@@ -785,32 +887,73 @@ void read_lux_sensor() {
     }
 }
 void read_environmental_sensors() {
-    // Check AHT20 status and reset if reading fails or is invalid
+    static uint8_t aht_err_count = 0;
+    static uint8_t bmp_err_count = 0;
+    int err_thresh = (i2c_recovery_errors > 0) ? i2c_recovery_errors : 3;
+
+    // Recover locked I2C bus if enabled (>0) and SDA is held LOW while idle or active sensors fail repeatedly
+    if (i2c_recovery_errors > 0) {
+        unsigned long now_ms = millis();
+        bool sda_stuck_low = (digitalRead(i2c_sda_pin) == LOW);
+        if ((sda_stuck_low || i2c_consecutive_failures >= (uint8_t)i2c_recovery_errors) &&
+            (now_ms - last_i2c_recovery_ms >= 30000UL)) {
+            last_i2c_recovery_ms = now_ms;
+            i2c_consecutive_failures = 0;
+            app_log("[I2C] Triggering runtime bus recovery (SDA=%s)...", sda_stuck_low ? "LOW" : "HIGH");
+            recover_i2c_bus(true);
+        }
+    }
+
+    bool any_i2c_ok = false;
+    bool aht_read_ok = false;
+    bool bmp_read_ok = false;
+    float aht_temp_c = 0.0f;
+    float aht_hum_pct = 0.0f;
+    float bmp_temp_c = 0.0f;
+    float bmp_press_hpa = 0.0f;
+
+    // Read & validate AHT20 once per cycle; tolerate transient glitches before resetting has_aht20
     if (has_aht20) {
         sensors_event_t humidity = {0};
         sensors_event_t temp = {0};
         if (aht.getEvent(&humidity, &temp)) {
             if (temp.temperature < -45.0f || temp.temperature > 80.0f || 
                 humidity.relative_humidity < 0.0f || humidity.relative_humidity > 100.0f) {
-                app_log("[AHT20] Invalid readings (T: %s C, H: %s %%). Resetting sensor status...", 
-                        String(temp.temperature, 1).c_str(), String(humidity.relative_humidity, 1).c_str());
+                aht_err_count++;
+                i2c_consecutive_failures++;
                 if (debug_logs_enabled) {
-                    app_log("[I2C Debug] [AHT20] Discarded invalid read - Temp: %s C, Hum: %s %%", 
+                    app_log("[I2C Debug] [AHT20] Discarded invalid read (%u/%d) - Temp: %s C, Hum: %s %%", 
+                            aht_err_count, err_thresh,
                             String(temp.temperature, 1).c_str(), String(humidity.relative_humidity, 1).c_str());
                 }
-                has_aht20 = false;
+                if (aht_err_count >= err_thresh) {
+                    app_log("[AHT20] Invalid readings (T: %s C, H: %s %%). Resetting sensor status...", 
+                            String(temp.temperature, 1).c_str(), String(humidity.relative_humidity, 1).c_str());
+                    has_aht20 = false;
+                    aht_err_count = 0;
+                }
             } else {
+                aht_err_count = 0;
+                aht_read_ok = true;
+                any_i2c_ok = true;
+                aht_temp_c = temp.temperature;
+                aht_hum_pct = humidity.relative_humidity;
                 if (debug_logs_enabled) {
                     app_log("[I2C Debug] [AHT20] Accepted read - Temp: %s C, Hum: %s %%", 
-                            String(temp.temperature, 1).c_str(), String(humidity.relative_humidity, 1).c_str());
+                            String(aht_temp_c, 1).c_str(), String(aht_hum_pct, 1).c_str());
                 }
             }
         } else {
-            app_log("[AHT20] Read event failed. Resetting sensor status...");
+            aht_err_count++;
+            i2c_consecutive_failures++;
             if (debug_logs_enabled) {
-                app_log("[I2C Debug] [AHT20] Discarded - Read event failed");
+                app_log("[I2C Debug] [AHT20] Discarded - Read event failed (%u/%d)", aht_err_count, err_thresh);
             }
-            has_aht20 = false;
+            if (aht_err_count >= err_thresh) {
+                app_log("[AHT20] Read event failed. Resetting sensor status...");
+                has_aht20 = false;
+                aht_err_count = 0;
+            }
         }
     }
 
@@ -818,60 +961,78 @@ void read_environmental_sensors() {
     if (!has_aht20) {
         if (aht.begin()) {
             has_aht20 = true;
+            aht_err_count = 0;
+            any_i2c_ok = true;
             app_log("AHT20 sensor dynamically initialized successfully.");
         }
     }
 
-    // Check BMP280 status and reset if reading is garbage or invalid
+    // Read & validate BMP280 once per cycle; discard single-read I2C glitches without dropping to N/A
     if (has_bmp280) {
         float temp = bmp.readTemperature();
         float press = bmp.readPressure() / 100.0f; // Pa to hPa
         if (temp > 80.0f || temp < -40.0f || press < 800.0f || press > 1200.0f) {
-            app_log("[BMP280] Invalid readings (T: %s C, P: %s hPa). Resetting sensor status...", 
-                    String(temp, 1).c_str(), String(press, 1).c_str());
+            bmp_err_count++;
+            i2c_consecutive_failures++;
             if (debug_logs_enabled) {
-                app_log("[I2C Debug] [BMP280] Discarded invalid read - Temp: %s C, Press: %s hPa", 
+                app_log("[I2C Debug] [BMP280] Discarded invalid read (%u/%d) - Temp: %s C, Press: %s hPa", 
+                        bmp_err_count, err_thresh,
                         String(temp, 1).c_str(), String(press, 1).c_str());
             }
-            has_bmp280 = false;
+            if (bmp_err_count >= err_thresh) {
+                app_log("[BMP280] Invalid readings (T: %s C, P: %s hPa). Resetting sensor status...", 
+                        String(temp, 1).c_str(), String(press, 1).c_str());
+                has_bmp280 = false;
+                bmp_err_count = 0;
+            }
         } else {
+            bmp_err_count = 0;
+            bmp_read_ok = true;
+            any_i2c_ok = true;
+            bmp_temp_c = temp;
+            bmp_press_hpa = press;
             if (debug_logs_enabled) {
                 app_log("[I2C Debug] [BMP280] Accepted read - Temp: %s C, Press: %s hPa", 
-                        String(temp, 1).c_str(), String(press, 1).c_str());
+                        String(bmp_temp_c, 1).c_str(), String(bmp_press_hpa, 1).c_str());
             }
         }
+    }
+
+    if (any_i2c_ok) {
+        i2c_consecutive_failures = 0;
     }
 
     // Dynamic initialization of BMP280 if not present
     if (!has_bmp280) {
         if (bmp.begin(0x76) || bmp.begin(0x77)) {
             has_bmp280 = true;
+            bmp_err_count = 0;
             app_log("BMP280 sensor dynamically initialized successfully.");
         }
     }
 
-    float raw_temp = 0.0f;
-    float raw_hum = 0.0f;
-
-    // Read AHT21 (for humidity, and fallback temperature)
-    if (has_aht20) {
-        sensors_event_t humidity = {0};
-        sensors_event_t temp = {0};
-        if (aht.getEvent(&humidity, &temp)) {
-            raw_hum = humidity.relative_humidity;
-            if (!has_bmp280) {
-                raw_temp = temp.temperature;
-            }
+    // Dynamic initialization of AS5600 and BH1750 if missed at boot or reset after errors
+    if (!has_as5600) {
+        Wire.beginTransmission(0x36);
+        if (Wire.endTransmission() == 0) {
+            has_as5600 = true;
+            app_log("AS5600 wind direction sensor dynamically initialized successfully.");
+        }
+    }
+    if (!has_bh1750) {
+        Wire.beginTransmission(0x23);
+        if (Wire.endTransmission() == 0) {
+            has_bh1750 = true;
+            Wire.beginTransmission(0x23);
+            Wire.write(0x10); // Continuous H-resolution mode
+            Wire.endTransmission();
+            app_log("BH1750 lux sensor dynamically initialized successfully.");
         }
     }
 
-    // Read BMP280 temperature (takes priority)
-    if (has_bmp280) {
-        raw_temp = bmp.readTemperature();
-    }
-
-    // Apply temperature offset
-    if (has_aht20 || has_bmp280) {
+    // Update temperature using validated readings (preserve previous value on transient single-read glitch)
+    if (bmp_read_ok || (aht_read_ok && !has_bmp280)) {
+        float raw_temp = bmp_read_ok ? bmp_temp_c : aht_temp_c;
         temperature_c = raw_temp + temp_offset;
         bool temp_updated = false;
         if (temperature_c < temp_min_c) {
@@ -888,29 +1049,29 @@ void read_environmental_sensors() {
             prefs.putFloat("t_max", temp_max_c);
             prefs.end();
         }
-    } else {
+    } else if (!has_aht20 && !has_bmp280) {
         temperature_c = 0.0f;
     }
 
-    // Apply humidity offset
-    if (has_aht20) {
-        humidity_pct = raw_hum + hum_offset;
+    // Update humidity using validated AHT20 reading
+    if (aht_read_ok) {
+        humidity_pct = aht_hum_pct + hum_offset;
         if (humidity_pct < 0.0f) humidity_pct = 0.0f;
         if (humidity_pct > 100.0f) humidity_pct = 100.0f;
-    } else {
+    } else if (!has_aht20) {
         humidity_pct = 0.0f;
     }
 
-    if (has_bmp280) {
-        float abs_pressure = bmp.readPressure() / 100.0F; // Pa to hPa
+    // Update pressure using validated BMP280 reading
+    if (bmp_read_ok) {
         if (altitude_m > 0) {
             // NOAA sea level pressure formula
-            pressure_hpa = abs_pressure * pow(1.0f - (0.0065f * altitude_m) / (temperature_c + 0.0065f * altitude_m + 273.15f), -5.257f);
+            pressure_hpa = bmp_press_hpa * pow(1.0f - (0.0065f * altitude_m) / (temperature_c + 0.0065f * altitude_m + 273.15f), -5.257f);
         } else {
-            pressure_hpa = abs_pressure;
+            pressure_hpa = bmp_press_hpa;
         }
         pressure_hpa += press_offset;
-    } else {
+    } else if (!has_bmp280) {
         pressure_hpa = 0.0f;
     }
 
@@ -999,7 +1160,10 @@ void setup() {
     load_settings();
     app_log("[System] Device UUID: %s", get_ping_device_id().c_str());
 
-    // Initialize I2C and environmental sensors
+    // Recover I2C bus if enabled (>0) in case a sensor was holding SDA LOW before reset, then initialize Wire
+    if (i2c_recovery_errors > 0) {
+        recover_i2c_bus(false);
+    }
     Wire.begin(i2c_sda_pin, i2c_scl_pin);
     Wire.setClock(i2c_clock_khz * 1000);
     delay(150); // Give I2C devices time to power on and stabilize

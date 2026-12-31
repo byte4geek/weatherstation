@@ -13,7 +13,7 @@
 #include <PubSubClient.h>
 
 // --- Firmware Version ---
-#define FIRMWARE_VERSION "1.0.8"
+#define FIRMWARE_VERSION "1.0.9"
 
 // --- RAIN DATA CONFIGURATION ---
 extern volatile uint32_t total_bucket_tips;
@@ -83,6 +83,7 @@ extern int rain_sensor_pin;       // GPIO pin for rain sensor (e.g. 14)
 extern int i2c_sda_pin;
 extern int i2c_scl_pin;
 extern int i2c_clock_khz;
+extern int i2c_recovery_errors;
 extern int altitude_m;
 extern float temp_offset;
 extern float hum_offset;

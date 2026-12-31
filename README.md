@@ -1,4 +1,4 @@
-# DIY Smart Weather Station (v1.0.8)
+# DIY Smart Weather Station (v1.0.9)
 
 A feature-rich, high-precision cross-platform (**ESP8266 & ESP32**) Smart Weather Station with a modern responsive Web Dashboard, single-board mobile Compact UI, Timezone & Daylight Saving Time (DST) configuration, Material Design Icons (MDI), dynamic sensor detection, customizable moving-average filters, Metric & Imperial unit system support, Home Assistant MQTT Auto-Discovery, full backup/restore capability, resilient Wi-Fi mesh roaming, and hardware factory reset logic.
 ---
@@ -564,13 +564,13 @@ pio run
 
 ### Pre-Compiled Firmware Binary Artifacts
 After compiling, the ready-to-use binaries are located in the project root:
-* **`WeatherStation_v1.0.8_ESP8266.bin`**:
+* **`WeatherStation_v1.0.9_ESP8266.bin`**:
   * For ESP8266 NodeMCU v2/v3 boards.
   * Flashable via USB or via Web UI OTA (`/update`).
-* **`WeatherStation_v1.0.8_ESP32_OTA.bin`**:
+* **`WeatherStation_v1.0.9_ESP32_OTA.bin`**:
   * Application binary for ESP32-WROOM / DevKitC boards.
   * Flashable via Web UI OTA (`/update`).
-* **`WeatherStation_v1.0.8_ESP32_MERGED_0x0.bin`**:
+* **`WeatherStation_v1.0.9_ESP32_MERGED_0x0.bin`**:
   * Complete unified 4 MB image containing bootloader (`0x1000`), partition table (`0x8000`), `boot_app0` (`0xe000`), and application (`0x10000`).
   * Flashable to offset `0x0` via **esptool.py** or **Espressif Flash Download Tool** when initializing a fresh ESP32 board.
 ---
@@ -584,7 +584,7 @@ Buy me a coffee
 ## 📄 License & Credits
 
 - **Author**: byte4geek
-- **Firmware Version**: v1.0.8 (Release 2026)
+- **Firmware Version**: v1.0.9 (Release 2026)
 - **License**: [MIT License](LICENSE.md)
 
 ```text

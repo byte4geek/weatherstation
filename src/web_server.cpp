@@ -986,6 +986,10 @@ const char index_html[] PROGMEM = R"rawliteral(
                             </select>
                         </div>
                         <div class="form-group">
+                            <label for="conf_i2c_rec_err">I2C Recovery Error Threshold (0 = Disabled):</label>
+                            <input type="number" id="conf_i2c_rec_err" min="0" max="20">
+                        </div>
+                        <div class="form-group">
                             <label for="conf_alt">Altitude (meters):</label>
                             <input type="number" id="conf_alt" min="0" max="9000">
                         </div>
@@ -2119,6 +2123,9 @@ R"rawliteral(        }
                     document.getElementById('conf_sda').value = c.sda;
                     document.getElementById('conf_scl').value = c.scl;
                     document.getElementById('conf_i2c_clk').value = c.i2c_clk;
+                    if (document.getElementById('conf_i2c_rec_err')) {
+                        document.getElementById('conf_i2c_rec_err').value = (c.i2c_rec_err !== undefined) ? c.i2c_rec_err : 3;
+                    }
                     document.getElementById('conf_alt').value = c.altitude;
                     document.getElementById('conf_t_offset').value = c.t_offset;
                     document.getElementById('conf_h_offset').value = c.h_offset;
@@ -2306,6 +2313,7 @@ R"rawliteral(
                 sda: parseInt(document.getElementById('conf_sda').value),
                 scl: parseInt(document.getElementById('conf_scl').value),
                 i2c_clk: parseInt(document.getElementById('conf_i2c_clk').value),
+                i2c_rec_err: document.getElementById('conf_i2c_rec_err') ? parseInt(document.getElementById('conf_i2c_rec_err').value) : 3,
                 altitude: parseInt(document.getElementById('conf_alt').value),
                 t_offset: parseFloat(document.getElementById('conf_t_offset').value),
                 h_offset: parseFloat(document.getElementById('conf_h_offset').value),
@@ -3137,6 +3145,7 @@ void setup_web_server() {
         doc["sda"] = i2c_sda_pin;
         doc["scl"] = i2c_scl_pin;
         doc["i2c_clk"] = i2c_clock_khz;
+        doc["i2c_rec_err"] = i2c_recovery_errors;
         doc["altitude"] = altitude_m;
         doc["t_offset"] = temp_offset;
         doc["h_offset"] = hum_offset;
@@ -3204,6 +3213,7 @@ void setup_web_server() {
         doc["sda"] = i2c_sda_pin;
         doc["scl"] = i2c_scl_pin;
         doc["i2c_clk"] = i2c_clock_khz;
+        doc["i2c_rec_err"] = i2c_recovery_errors;
         doc["altitude"] = altitude_m;
         doc["t_offset"] = temp_offset;
         doc["h_offset"] = hum_offset;
@@ -3288,6 +3298,9 @@ void setup_web_server() {
                 i2c_sda_pin = doc["sda"] | 4;
                 i2c_scl_pin = doc["scl"] | 5;
                 i2c_clock_khz = doc["i2c_clk"] | 100;
+                i2c_recovery_errors = doc["i2c_rec_err"].is<int>() ? doc["i2c_rec_err"].as<int>() : 3;
+                if (i2c_recovery_errors < 0) i2c_recovery_errors = 0;
+                if (i2c_recovery_errors > 20) i2c_recovery_errors = 20;
                 altitude_m = doc["altitude"] | 0;
                 temp_offset = doc["t_offset"] | 0.0f;
                 hum_offset = doc["h_offset"] | 0.0f;
@@ -3296,6 +3309,7 @@ void setup_web_server() {
                 local_prefs.putInt("sda", i2c_sda_pin);
                 local_prefs.putInt("scl", i2c_scl_pin);
                 local_prefs.putInt("i2c_clk", i2c_clock_khz);
+                local_prefs.putInt("i2c_rec_err", i2c_recovery_errors);
                 local_prefs.putInt("alt", altitude_m);
                 local_prefs.putFloat("t_offset", temp_offset);
                 local_prefs.putFloat("h_offset", hum_offset);
